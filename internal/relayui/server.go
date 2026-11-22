@@ -118,9 +118,11 @@ func (h *handler) getState(w http.ResponseWriter, req *http.Request) {
 	now := time.Now()
 	h.mu.Lock()
 	inRate, outRate := 0.0, 0.0
+	// GPT: счётчики сбрасываются при отключении узла, поэтому разницу
+	// считаем только если сумма не уменьшилась — иначе uint64 даёт мусор.
 	if !h.lastT.IsZero() {
 		dt := now.Sub(h.lastT).Seconds()
-		if dt > 0.2 {
+		if dt > 0.2 && totalIn >= h.lastIn && totalOut >= h.lastOut {
 			inRate = float64(totalIn-h.lastIn) / dt
 			outRate = float64(totalOut-h.lastOut) / dt
 		}
