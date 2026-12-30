@@ -25,6 +25,17 @@ func TestClassifiesPhysicalAndVirtualAdapters(t *testing.T) {
 	if got := classify(virtual, "xray_tun wintun tunnel"); got != Tunnel {
 		t.Fatalf("Wintun route = %s", got)
 	}
+	if got := classify(virtual, "vpn-test vpn-project/vpn-test tunnel"); got != Tunnel {
+		t.Fatalf("vpn-project route = %s", got)
+	}
+	if got := classify(physical, "spoofed wireguard alias"); got != Physical {
+		t.Fatalf("renamed physical interface = %s", got)
+	}
+	inactive := virtual
+	inactive.OperStatus = windows.IfOperStatusDown
+	if got := classify(inactive, "wintun"); got != Unknown {
+		t.Fatalf("inactive tunnel route = %s", got)
+	}
 	if got := classify(virtual, "virtual switch"); got != Unknown {
 		t.Fatalf("unknown virtual adapter = %s", got)
 	}
@@ -48,6 +59,18 @@ func TestLiveWindowsEgress(t *testing.T) {
 	} else {
 		t.Logf("strict mode rejected %s through %s", tunnel, route.Interface)
 	}
+	if conn, route, err := Dial(ctx, VPN, physical); conn != nil || route.Kind != Physical ||
+		!errors.Is(err, ErrVPNUnavailable) {
+		t.Fatalf("expected VPN-only rejection on physical route: %+v (%v)", route, err)
+	} else {
+		t.Logf("VPN-only mode rejected %s through %s", physical, route.Interface)
+	}
+	vpnConn, vpnRoute, err := Dial(ctx, VPN, tunnel)
+	if err != nil || vpnRoute.Kind != Tunnel {
+		t.Fatalf("VPN-only connect: %+v (%v)", vpnRoute, err)
+	}
+	_ = vpnConn.Close()
+	t.Logf("VPN-only socket connected to %s pinned to %s", tunnel, vpnRoute.Interface)
 	conn, route, err := Dial(ctx, Direct, physical)
 	if err != nil {
 		t.Fatalf("strict physical connect: %+v (%v)", route, err)

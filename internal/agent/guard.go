@@ -81,6 +81,11 @@ func (g *Guard) allowedHost(spec, host string) bool {
 // так исключается DNS-rebinding, при котором домен сначала отдаёт
 // публичный адрес, а на момент соединения — локальный.
 func (g *Guard) Resolve(ctx context.Context, host string, port int, domains string) (string, error) {
+	return g.resolve(ctx, host, port, domains, net.DefaultResolver.LookupIPAddr)
+}
+
+// GPT: Keep destination checks identical for system and VPN-bound DNS.
+func (g *Guard) resolve(ctx context.Context, host string, port int, domains string, lookup func(context.Context, string) ([]net.IPAddr, error)) (string, error) {
 	if !g.allowed(port) {
 		return "", &protocol.OpenError{
 			Code:    protocol.CodeNotAllowed,
@@ -97,7 +102,7 @@ func (g *Guard) Resolve(ctx context.Context, host string, port int, domains stri
 		}
 	}
 
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, err := lookup(ctx, host)
 	if err != nil {
 		return "", &protocol.OpenError{Code: protocol.CodeUnreachable, Message: "не удалось разрешить имя"}
 	}

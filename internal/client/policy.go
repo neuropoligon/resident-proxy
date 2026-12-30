@@ -11,19 +11,24 @@ import (
 	"exitnode/internal/secure"
 )
 
-// GPT: Fetch policy only after checking both outer TLS and the invitation secret.
+// QueryPolicy uses the established VPS transport for existing callers.
 func QueryPolicy(ctx context.Context, server, key string) (protocol.Policy, error) {
+	return QueryPolicyWithConfig(ctx, Config{Server: server, Key: key, TLS: true})
+}
+
+// GPT: Fetch policy using the same authenticated transport that will carry site traffic.
+func QueryPolicyWithConfig(ctx context.Context, cfg Config) (protocol.Policy, error) {
 	var policy protocol.Policy
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	up, err := dialUpstream(ctx, Config{Server: server, Key: key, TLS: true})
+	up, err := dialUpstream(ctx, cfg)
 	if err != nil {
 		return policy, err
 	}
 	defer up.Close()
 	deadline, _ := ctx.Deadline()
 	_ = up.SetDeadline(deadline)
-	sec, err := secure.Client(ctx, up, key)
+	sec, err := secure.Client(ctx, up, cfg.Key)
 	if err != nil {
 		return policy, err
 	}

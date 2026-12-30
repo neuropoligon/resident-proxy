@@ -36,6 +36,7 @@ type Config struct {
 	Insecure    bool
 	AllowRemote bool
 	SocksOnly   bool
+	LAN         protocol.Invitation
 }
 
 type State struct {
@@ -214,14 +215,16 @@ func (m *Manager) acceptHTTP(ln net.Listener) {
 }
 
 // dialTarget открывает шифрованный туннель до цели на узле выхода.
-// #GPT: подтверждаем ключ узла по внутреннему TLS до отправки адреса сайта.
-func (m *Manager) dialTarget(cfg Config, host string, port int) (net.Conn, error) {
-	up, err := dialUpstream(context.Background(), cfg)
+// GPT: Confirm inner TLS and cancel the handshake when its caller stops.
+func (m *Manager) dialTarget(ctx context.Context, cfg Config, host string, port int) (net.Conn, error) {
+	up, err := dialUpstream(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	stopHandshake := context.AfterFunc(ctx, func() { _ = up.Close() })
+	defer stopHandshake()
 	deadline, _ := ctx.Deadline()
 	_ = up.SetDeadline(deadline)
 	sec, err := secure.Client(ctx, up, cfg.Key)
@@ -279,7 +282,7 @@ func (m *Manager) handleHTTP(c net.Conn) {
 		return
 	}
 
-	up, err := m.dialTarget(m.cfgCopy(), host, port)
+	up, err := m.dialTarget(context.Background(), m.cfgCopy(), host, port)
 	if err != nil {
 		m.log.Printf("%s:%d: %v", host, port, err)
 		_, _ = c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
@@ -377,7 +380,7 @@ func (m *Manager) handle(c net.Conn) {
 	port := int(binary.BigEndian.Uint16(portBuf))
 
 	cfg := m.cfgCopy()
-	sec, err := m.dialTarget(cfg, host, port)
+	sec, err := m.dialTarget(context.Background(), cfg, host, port)
 	if err != nil {
 		m.log.Printf("%s:%d: %v", host, port, err)
 		reply(c, 5)
@@ -429,6 +432,9 @@ func Run(cfg Config, logger *log.Logger) error {
 // шлюз не должен знать ни ключ, ни настоящий сайт.
 // GPT: Bound lookup, TLS and SOCKS negotiation when fetching owner policy.
 func dialUpstream(ctx context.Context, cfg Config) (net.Conn, error) {
+	if cfg.LAN.Version == protocol.LANInvitationVersion {
+		return dialLAN(ctx, cfg.LAN)
+	}
 	if len(cfg.Key) > 255 {
 		return nil, errors.New("ключ слишком длинный")
 	}

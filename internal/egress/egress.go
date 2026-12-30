@@ -12,13 +12,17 @@ import (
 const (
 	System = "system"
 	Direct = "direct"
+	VPN    = "vpn"
 
 	Physical = "physical"
 	Tunnel   = "tunnel"
 	Unknown  = "unknown"
 )
 
-var ErrDirectUnavailable = errors.New("a direct interface could not be confirmed")
+var (
+	ErrDirectUnavailable = errors.New("a direct interface could not be confirmed")
+	ErrVPNUnavailable    = errors.New("a VPN interface could not be confirmed")
+)
 
 type Route struct {
 	Kind      string
@@ -40,19 +44,32 @@ func Lookup(address string) Route {
 	return lookup(ip.Unmap())
 }
 
-// GPT: Bind a strict connection to the physical interface selected by the OS.
+// GPT: Require and pin the selected interface for strict outgoing modes.
 func Dial(ctx context.Context, mode, address string) (net.Conn, Route, error) {
+	return DialWithVPN(ctx, mode, address, VPNConfig{})
+}
+
+// GPT: Use the selected VPN adapter in addition to the strict route class.
+func DialWithVPN(ctx context.Context, mode, address string, vpn VPNConfig) (net.Conn, Route, error) {
 	path := Lookup(address)
 	dialer := net.Dialer{Timeout: 15 * time.Second}
 	network := "tcp"
-	if mode == Direct {
-		if path.Kind != Physical {
-			return nil, path, ErrDirectUnavailable
+	var requiredKind string
+	var unavailable error
+	switch mode {
+	case Direct:
+		requiredKind, unavailable = Physical, ErrDirectUnavailable
+	case VPN:
+		requiredKind, unavailable = Tunnel, ErrVPNUnavailable
+	}
+	if unavailable != nil {
+		if path.Kind != requiredKind || (mode == VPN && !vpn.Allows(path)) {
+			return nil, path, unavailable
 		}
 		host, _, _ := net.SplitHostPort(address)
 		ip, err := netip.ParseAddr(host)
 		if err != nil {
-			return nil, path, ErrDirectUnavailable
+			return nil, path, unavailable
 		}
 		network = "tcp6"
 		if ip.Unmap().Is4() {
@@ -62,21 +79,25 @@ func Dial(ctx context.Context, mode, address string) (net.Conn, Route, error) {
 	}
 	conn, err := dialer.DialContext(ctx, network, address)
 	if err != nil {
+		if errors.Is(err, ErrVPNUnavailable) {
+			return nil, path, unavailable
+		}
 		return nil, path, err
 	}
 	current := Lookup(address)
-	if mode == Direct && !path.SamePhysical(current) {
+	if unavailable != nil && !path.SamePinned(current) {
 		_ = conn.Close()
-		return nil, current, ErrDirectUnavailable
+		return nil, current, unavailable
 	}
 	return conn, current, nil
 }
 
-func (r Route) SamePhysical(other Route) bool {
-	return r.Kind == Physical && other.Kind == Physical && r.index == other.index && r.luid == other.luid
+// GPT: A pinned socket remains valid only on the same active adapter and route type.
+func (r Route) SamePinned(other Route) bool {
+	return r.Kind == other.Kind && r.Interface == other.Interface && r.index != 0 && r.index == other.index && r.luid != 0 && r.luid == other.luid
 }
 
-func validMode(mode string) bool { return mode == System || mode == Direct }
+func validMode(mode string) bool { return mode == System || mode == Direct || mode == VPN }
 
 func readMode(text string) (string, error) {
 	mode := strings.TrimSpace(text)

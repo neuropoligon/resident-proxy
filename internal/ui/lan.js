@@ -1,0 +1,44 @@
+"use strict";
+
+const lanText = {
+  title: "\u041b\u043e\u043a\u0430\u043b\u044c\u043d\u0430\u044f \u0441\u0435\u0442\u044c",
+  address: "\u041b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0439 \u0430\u0434\u0440\u0435\u0441 \u0438 \u043f\u043e\u0440\u0442",
+  apply: "\u041f\u0440\u0438\u043c\u0435\u043d\u0438\u0442\u044c",
+  ready: "\u041b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0439 \u043f\u043e\u0440\u0442 \u043e\u0442\u043a\u0440\u044b\u0442",
+  pending: "\u0423\u043a\u0430\u0436\u0438\u0442\u0435 \u043b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0439 \u0430\u0434\u0440\u0435\u0441 \u0432 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430\u0445",
+  note: "\u0423\u043a\u0430\u0436\u0438\u0442\u0435 IPv4 \u0438 \u043f\u043e\u0440\u0442 \u0441\u0432\u043e\u0435\u0433\u043e \u043a\u043e\u043c\u043f\u044c\u044e\u0442\u0435\u0440\u0430. \u0410\u0434\u0440\u0435\u0441 \u0434\u0435\u0439\u0441\u0442\u0432\u0443\u0435\u0442 \u0434\u043e \u0437\u0430\u043a\u0440\u044b\u0442\u0438\u044f \u0443\u0437\u043b\u0430. \u041c\u0435\u043d\u044f\u0442\u044c \u0435\u0433\u043e \u043c\u043e\u0436\u043d\u043e \u043f\u0440\u0438 \u0432\u044b\u043a\u043b\u044e\u0447\u0435\u043d\u043d\u043e\u043c \u0434\u043e\u0441\u0442\u0443\u043f\u0435.",
+  lan_invalid_address: "\u0423\u043a\u0430\u0436\u0438\u0442\u0435 \u043d\u0430\u0437\u043d\u0430\u0447\u0435\u043d\u043d\u044b\u0439 \u044d\u0442\u043e\u043c\u0443 \u043a\u043e\u043c\u043f\u044c\u044e\u0442\u0435\u0440\u0443 \u043b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0439 IPv4 \u0438 \u043f\u043e\u0440\u0442.",
+  lan_bind_failed: "\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043e\u0442\u043a\u0440\u044b\u0442\u044c \u043f\u043e\u0440\u0442 \u043d\u0430 \u044d\u0442\u043e\u043c \u0430\u0434\u0440\u0435\u0441\u0435.",
+  lan_config_disabled: "\u0412\u044b\u043a\u043b\u044e\u0447\u0438\u0442\u0435 \u0434\u043e\u0441\u0442\u0443\u043f \u043f\u0435\u0440\u0435\u0434 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u0435\u043c \u0430\u0434\u0440\u0435\u0441\u0430.",
+  lan_address_required: "\u0421\u043d\u0430\u0447\u0430\u043b\u0430 \u0437\u0430\u0434\u0430\u0439\u0442\u0435 \u043b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0439 \u0430\u0434\u0440\u0435\u0441 \u0432 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430\u0445.",
+  failed: "\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u0430\u0434\u0440\u0435\u0441."
+};
+
+$("lanTitle").textContent = lanText.title;
+$("lanLabel").textContent = lanText.address;
+$("lanApply").textContent = lanText.apply;
+let lastLANAddress = "";
+
+function renderLAN(s) {
+  $("lanSettings").hidden = !s.lan_only;
+  $("autostartSettings").hidden = Boolean(s.lan_only);
+  $("agentInvite").hidden = Boolean(s.lan_only);
+  $("newKeyHint").hidden = Boolean(s.lan_only);
+  $("relayLabel").textContent = s.lan_only ? lanText.title : T.gateway;
+  if (!s.lan_only) return;
+
+  const address = s.lan_address || "";
+  if (address !== lastLANAddress && document.activeElement !== $("lanInput")) {
+    $("lanInput").value = address;
+    lastLANAddress = address;
+  }
+  $("lanApply").disabled = Boolean(s.enabled);
+  $("lanInput").disabled = Boolean(s.enabled);
+  $("lanNote").textContent = [address, s.lan_subnet, lanText.note].filter(Boolean).join(" \u00b7 ");
+}
+
+$("lanApply").addEventListener("click", async () => {
+  const input = $("lanInput");
+  const res = await post("/api/lan", { address: input.value.trim() });
+  $("lanError").textContent = res?.ok ? "" : (lanText[res?.error] || lanText.failed);
+});

@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -26,19 +25,13 @@ const (
 	domainKey  = "EXITNODE_ROUTE_DOMAIN="
 )
 
-var hostname = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-
 type Settings struct {
 	Domain string
 	Owner  string
 	Relay  string
 }
 
-type Invitation struct {
-	Version int    `json:"version"`
-	Server  string `json:"server"`
-	Key     string `json:"key"`
-}
+type Invitation = protocol.Invitation
 
 type Selection struct {
 	Invitation
@@ -46,7 +39,7 @@ type Selection struct {
 }
 
 func ValidDomain(name string) bool {
-	return len(name) <= 253 && hostname.MatchString(name) && net.ParseIP(name) == nil
+	return protocol.ValidDomain(name)
 }
 
 // GPT: Use the exact settings consumed by the installed route service.

@@ -9,12 +9,20 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"regexp"
 	"time"
 
 	"github.com/hashicorp/yamux"
 )
 
 const Version = "0.4.0"
+
+var hostname = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// GPT: Use the same exact DNS hostname validation in the policy and HTTPS proxy.
+func ValidDomain(name string) bool {
+	return len(name) <= 253 && hostname.MatchString(name) && net.ParseIP(name) == nil
+}
 
 // E2EHost — фиктивная цель, которую видит шлюз. Настоящая цель
 // передаётся уже внутри шифрованного потока.

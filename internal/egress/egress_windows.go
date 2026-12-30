@@ -12,9 +12,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func Supported() bool { return true }
+func Supported() bool       { return true }
+func DirectSupported() bool { return true }
 
-// GPT: Confirm only operational hardware Ethernet and Wi-Fi as physical routes.
+// GPT: Classify only active Ethernet, Wi-Fi and recognized VPN interfaces.
 func lookup(ip netip.Addr) Route {
 	var socket windows.Sockaddr = &windows.SockaddrInet6{Addr: ip.As16()}
 	if ip.Is4() {
@@ -33,20 +34,23 @@ func lookup(ip netip.Addr) Route {
 	return Route{Kind: classify(row, description), Interface: name, index: index, luid: row.InterfaceLuid}
 }
 
+// GPT: A VPN route must be up and virtual. An adapter alias alone cannot reclassify hardware.
 func classify(row windows.MibIfRow2, description string) string {
-	if row.Type == windows.IF_TYPE_TUNNEL || row.TunnelType != 0 {
-		return Tunnel
-	}
-	for _, name := range []string{"wintun", "wireguard", "xray_tun", "tap-windows", "openvpn", "tailscale"} {
-		if strings.Contains(description, name) {
-			return Tunnel
-		}
-	}
 	const hardware = 1 << 0
 	const filterOrUnavailable = 1<<1 | 1<<4 | 1<<5 | 1<<7
-	if row.InterfaceAndOperStatusFlags&hardware == 0 ||
-		row.InterfaceAndOperStatusFlags&filterOrUnavailable != 0 ||
+	if row.InterfaceAndOperStatusFlags&filterOrUnavailable != 0 ||
 		row.OperStatus != windows.IfOperStatusUp || row.InterfaceLuid == 0 {
+		return Unknown
+	}
+	if row.InterfaceAndOperStatusFlags&hardware == 0 {
+		if row.Type == windows.IF_TYPE_TUNNEL || row.TunnelType != 0 {
+			return Tunnel
+		}
+		for _, name := range []string{"wintun", "wireguard", "xray_tun", "tap-windows", "openvpn", "tailscale", "vpn-project/"} {
+			if strings.Contains(description, name) {
+				return Tunnel
+			}
+		}
 		return Unknown
 	}
 	if row.Type == windows.IF_TYPE_ETHERNET_CSMACD || row.Type == windows.IF_TYPE_IEEE80211 {

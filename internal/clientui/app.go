@@ -18,32 +18,33 @@ import (
 
 	"exitnode/internal/buildinfo"
 	"exitnode/internal/client"
+	"exitnode/internal/protocol"
 	"exitnode/internal/sysproxy"
 )
 
 //go:embed index.html
 var indexHTML []byte
 
-type saved struct {
-	Server string `json:"server"`
-	Key    string `json:"key"`
-}
+type saved = protocol.Invitation
 
 type App struct {
-	mgr  *client.Manager
-	log  *log.Logger
-	path string
+	mgr          *client.Manager
+	log          *log.Logger
+	path         string
+	routePreview bool
 
 	mu   sync.Mutex
 	cfg  saved
 	last string
 }
 
-func NewApp(mgr *client.Manager, path string, logger *log.Logger) *App {
-	a := &App{mgr: mgr, path: path, log: logger}
+func NewApp(mgr *client.Manager, path string, logger *log.Logger, preview bool) *App {
+	a := &App{mgr: mgr, path: path, log: logger, routePreview: preview}
 	a.load()
 	// GPT: если прошлый запуск завершился аварийно, возвращаем настройки прокси.
-	sysproxy.RestoreIfLeftover()
+	if !preview {
+		sysproxy.RestoreIfLeftover()
+	}
 	return a
 }
 
@@ -81,28 +82,36 @@ func (a *App) Connect(server, key string) error {
 	key = strings.TrimSpace(key)
 
 	a.mu.Lock()
-	if server == "" {
-		server = a.cfg.Server
-	}
-	if key == "" {
-		key = a.cfg.Key
-	}
+	s := a.cfg
 	a.mu.Unlock()
-
+	if s.Version == protocol.LANInvitationVersion {
+		if key == "" && (server == "" || server == s.Address) {
+			return a.connectInvitation(s)
+		}
+	} else {
+		if server == "" {
+			server = s.Server
+		}
+		if key == "" {
+			key = s.Key
+		}
+	}
 	if server == "" || key == "" {
 		return errors.New("нужны адрес шлюза и ключ")
 	}
+	return a.connectInvitation(protocol.Invitation{Server: server, Key: key})
+}
 
-	listen, err := freeListen()
+// GPT: Save the typed invitation so LAN reconnects preserve the chosen transport.
+func (a *App) connectInvitation(inv protocol.Invitation) error {
+	cfg, err := client.InvitationConfig(inv)
+	if err != nil {
+		return err
+	}
+	cfg.Listen, err = freeListen()
 	if err != nil {
 		a.setError(err.Error())
 		return err
-	}
-	cfg := client.Config{
-		Listen: listen,
-		Server: server,
-		Key:    key,
-		TLS:    true,
 	}
 	if err := a.mgr.Start(cfg); err != nil {
 		a.setError(err.Error())
@@ -110,21 +119,27 @@ func (a *App) Connect(server, key string) error {
 	}
 
 	a.mu.Lock()
-	a.cfg = saved{Server: server, Key: key}
+	a.cfg = inv
 	a.last = ""
 	a.mu.Unlock()
 	a.save()
 	return nil
 }
 
+// GPT: Keep preview independent of the Windows HTTP proxy.
 func (a *App) Disconnect() {
-	_ = sysproxy.Disable()
+	if !a.routePreview {
+		_ = sysproxy.Disable()
+	}
 	a.mgr.Stop()
 }
 
 // SetSystemProxy включает или выключает системный прокси Windows.
 // GPT: прокси включается только при работающем клиенте, иначе порт мёртв.
 func (a *App) SetSystemProxy(on bool) error {
+	if a.routePreview {
+		return errors.New("Windows route preview cannot enable the system HTTP proxy")
+	}
 	if !sysproxy.Supported() {
 		return errors.New("системный прокси доступен только в Windows")
 	}
@@ -148,30 +163,17 @@ func (a *App) Toggle() {
 
 func (a *App) Running() bool { return a.mgr.Running() }
 
-// Import читает файл приглашения и сразу подключается.
+// GPT: Open an invitation with its explicit transport.
 func (a *App) Import(path string) error {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	var inv struct {
-		Version int    `json:"version"`
-		Server  string `json:"server"`
-		Key     string `json:"key"`
-		Name    string `json:"name"`
-	}
+	var inv protocol.Invitation
 	if err := json.Unmarshal(b, &inv); err != nil {
 		return errors.New("файл не похож на приглашение")
 	}
-	if inv.Server == "" || inv.Key == "" {
-		return errors.New("в приглашении нет адреса или ключа")
-	}
-
-	a.mu.Lock()
-	a.cfg = saved{Server: inv.Server, Key: inv.Key}
-	a.mu.Unlock()
-	a.save()
-	return a.Connect("", "")
+	return a.connectInvitation(inv)
 }
 
 func (a *App) setError(msg string) {
@@ -228,7 +230,7 @@ func (a *App) state() stateView {
 		Uptime:         int64(time.Since(st.Started).Seconds()),
 		Platform:       runtime.GOOS,
 		SystemProxy:    sysproxy.Enabled(),
-		CanSystemProxy: sysproxy.Supported(),
+		CanSystemProxy: sysproxy.Supported() && !a.routePreview,
 		HTTPProxy:      st.HTTPListen,
 		Error:          last,
 	}
@@ -268,14 +270,21 @@ func Serve(addr string, app *App, logger *log.Logger, onReady func(url string)) 
 			return
 		}
 		var body struct {
-			Server string `json:"server"`
-			Key    string `json:"key"`
+			Server string               `json:"server"`
+			Key    string               `json:"key"`
+			Invite *protocol.Invitation `json:"invite"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		if err := app.Connect(body.Server, body.Key); err != nil {
+		var err error
+		if body.Invite != nil {
+			err = app.connectInvitation(*body.Invite)
+		} else {
+			err = app.Connect(body.Server, body.Key)
+		}
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -319,16 +328,20 @@ func Serve(addr string, app *App, logger *log.Logger, onReady func(url string)) 
 		mux.ServeHTTP(w, r)
 	})
 
-	panelURL, cleanup := bindSystemRoute(mux, "http://"+displayAddr(ln.Addr().String())+"/", logger)
+	panelURL, cleanup := bindSystemRoute(mux, "http://"+displayAddr(ln.Addr().String())+"/", logger, app.routePreview)
 	defer cleanup()
 	if onReady != nil {
 		onReady(panelURL)
+	}
+	writeTimeout := 30 * time.Second
+	if app.routePreview {
+		writeTimeout = 50 * time.Second
 	}
 	srv := &http.Server{
 		Handler:           guard,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}

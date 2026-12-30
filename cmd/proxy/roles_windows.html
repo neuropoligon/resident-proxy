@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Exitnode</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; background: #0d1014; color: #eff4fa; font: 15px "Segoe UI", sans-serif; }
+main { max-width: 520px; margin: 0 auto; padding: 30px 28px; }
+h1 { font-size: 22px; margin: 0 0 16px; }
+.choices { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+button { padding: 13px 14px; border: 1px solid #354250; background: #181f28; color: inherit; border-radius: 10px; font: inherit; text-align: left; cursor: pointer; }
+button:focus-visible, button:hover { border-color: #65b2ff; outline: none; }
+button:disabled { opacity: .60; cursor: default; }
+strong, small { display: block; }
+small { margin-top: 6px; color: #bac6d4; line-height: 1.35; font-size: 13px; }
+#inviteButton, #ownerLAN { margin-top: 12px; }
+#status { margin-top: 12px; color: #f7bc7e; min-height: 1.25em; }
+.update { border-top: 1px solid #354250; margin-top: 16px; padding-top: 12px; }
+.update-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#updateButton { padding: 7px 12px; }
+#updateStatus { color: #bac6d4; font-size: 13px; margin: 6px 0 0; }
+</style>
+</head>
+<body>
+<main aria-labelledby="title">
+  <h1 id="title"></h1>
+  <section class="choices">
+    <button id="owner" type="button"><strong id="ownerTitle"></strong><small id="ownerHint"></small></button>
+    <button id="client" type="button"><strong id="clientTitle"></strong><small id="clientHint"></small></button>
+  </section>
+  <input id="invite" type="file" accept=".exitnode,.json" hidden>
+  <button id="ownerLAN" type="button"></button>
+  <button id="inviteButton" type="button" hidden></button>
+  <div role="status" id="status"></div>
+  <section class="update">
+    <div class="update-row">
+      <small id="installedVersion"></small>
+      <button id="updateButton" type="button" disabled></button>
+    </div>
+    <p role="status" id="updateStatus"></p>
+  </section>
+</main>
+<script>
+"use strict";
+const text = {
+  updateButton: "\u041e\u0431\u043d\u043e\u0432\u0438\u0442\u044c",
+  installUpdate: "\u0423\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c",
+  installedVersion: "\u0412\u0435\u0440\u0441\u0438\u044f",
+  update_checking: "\u041f\u0440\u043e\u0432\u0435\u0440\u044f\u0435\u043c \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f\u2026",
+  update_available: "\u0414\u043e\u0441\u0442\u0443\u043f\u043d\u0430 \u0432\u0435\u0440\u0441\u0438\u044f",
+  update_preparing: "\u0421\u043a\u0430\u0447\u0438\u0432\u0430\u0435\u043c \u0438 \u043f\u0440\u043e\u0432\u0435\u0440\u044f\u0435\u043c \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0449\u0438\u043a\u0438. \u041f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u0435 \u0437\u0430\u043a\u0440\u043e\u0435\u0442\u0441\u044f \u043d\u0430 \u0432\u0440\u0435\u043c\u044f \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0438.",
+  update_current: "\u0423\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u0430 \u043f\u043e\u0441\u043b\u0435\u0434\u043d\u044f\u044f \u0434\u043e\u0441\u0442\u0443\u043f\u043d\u0430\u044f \u0432\u0435\u0440\u0441\u0438\u044f.",
+  update_invalid: "\u0412 \u0440\u0435\u043b\u0438\u0437\u0435 \u043d\u0435\u0442 \u043f\u043e\u0434\u0445\u043e\u0434\u044f\u0449\u0435\u0433\u043e \u043f\u0440\u043e\u0432\u0435\u0440\u0435\u043d\u043d\u043e\u0433\u043e \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0449\u0438\u043a\u0430.",
+  update_check_error: "\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f.",
+  update_no_recovery: "\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u043e\u043b\u0443\u0447\u0438\u0442\u044c \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0449\u0438\u043a \u0442\u0435\u043a\u0443\u0449\u0435\u0439 \u0432\u0435\u0440\u0441\u0438\u0438 \u0434\u043b\u044f \u0432\u043e\u0441\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f.",
+  update_download_error: "\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043a\u0430\u0447\u0430\u0442\u044c \u043d\u043e\u0432\u0443\u044e \u0432\u0435\u0440\u0441\u0438\u044e.",
+  update_portable: "\u0414\u043b\u044f \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0439 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u0435 Exitnode \u0448\u0442\u0430\u0442\u043d\u044b\u043c Windows-\u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0449\u0438\u043a\u043e\u043c.",
+  update_close_roles: "\u0417\u0430\u043a\u0440\u043e\u0439\u0442\u0435 \u043e\u0431\u0435 \u0440\u043e\u043b\u0438 Exitnode \u0447\u0435\u0440\u0435\u0437 \u043c\u0435\u043d\u044e \u0432 \u0442\u0440\u0435\u0435 \u0438 \u043f\u043e\u0432\u0442\u043e\u0440\u0438\u0442\u0435 \u043f\u043e\u043f\u044b\u0442\u043a\u0443.",
+  update_busy: "\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0443\u0436\u0435 \u0432\u044b\u043f\u043e\u043b\u043d\u044f\u0435\u0442\u0441\u044f.",
+  update_error: "\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u043e\u0434\u0433\u043e\u0442\u043e\u0432\u0438\u0442\u044c \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435.",
+  update_done: "\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u043e.",
+  update_restored: "\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c. \u0420\u0430\u0431\u043e\u0447\u0430\u044f \u0432\u0435\u0440\u0441\u0438\u044f \u0432\u043e\u0441\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u0430.",
+  ownerLAN: "\u0412\u043e\u043b\u043e\u043d\u0442\u0451\u0440 \u0432 \u043b\u043e\u043a\u0430\u043b\u044c\u043d\u043e\u0439 \u0441\u0435\u0442\u0438",
+  lan_close_owner: "\u0421\u043d\u0430\u0447\u0430\u043b\u0430 \u0437\u0430\u043a\u0440\u043e\u0439\u0442\u0435 \u0442\u0435\u043a\u0443\u0449\u0438\u0439 \u0443\u0437\u0435\u043b \u0447\u0435\u0440\u0435\u0437 \u043c\u0435\u043d\u044e \u0432 \u0442\u0440\u0435\u0435.",
+  title: "Выберите роль",
+  ownerTitle: "Я волонтёр",
+  ownerHint: "Предоставить доступ через свой компьютер",
+  clientTitle: "Я клиент",
+  clientHint: "Подключиться к узлу по приглашению",
+  inviteButton: "Выбрать приглашение узла…",
+  invite_needed: "Для первого запуска нужен файл приглашения волонтёра.",
+  invalid_invite: "Файл приглашения волонтёра недействителен.",
+  port_in_use: "Порт панели занят другой программой.",
+  client_in_tray: "Клиент уже запущен. Откройте его панель через значок в трее.",
+  launch_error: "Не удалось открыть выбранную роль."
+};
+const el = (id) => document.getElementById(id);
+for (const id of ["title", "ownerTitle", "ownerHint", "clientTitle", "clientHint", "ownerLAN", "inviteButton"]) {
+  el(id).textContent = text[id];
+}
+let busy = false;
+let updateAction = false;
+let updateState = null;
+
+function renderChooserButtons() {
+  const preparing = updateState?.status === "update_preparing";
+  const checking = updateState?.status === "update_checking";
+  for (const id of ["owner", "client", "ownerLAN", "inviteButton"]) el(id).disabled = busy || preparing;
+  el("updateButton").disabled = !updateState || busy || updateAction || preparing || checking;
+}
+
+async function refreshUpdate() {
+  try {
+    updateState = await readExitnodeUpdate();
+    el("installedVersion").textContent = text.installedVersion + " " + updateState.current;
+    const action = updateState.available ? text.installUpdate : text.updateButton;
+    el("updateButton").textContent = action;
+    const message = (text[updateState.status] || "") + (updateState.status === "update_available" ? " " + updateState.available : "");
+    if (el("updateStatus").textContent !== message) el("updateStatus").textContent = message;
+  } finally {
+    renderChooserButtons();
+  }
+}
+
+el("updateButton").textContent = text.updateButton;
+el("updateButton").onclick = async () => {
+  if (el("updateButton").disabled) return;
+  updateAction = true;
+  renderChooserButtons();
+  try {
+    if (updateState.available) await installExitnodeUpdate();
+    else await checkExitnodeUpdate();
+    await refreshUpdate();
+  } finally {
+    updateAction = false;
+    renderChooserButtons();
+  }
+};
+
+async function choose(role, invitation = "") {
+  if (busy || updateState?.status === "update_preparing") return;
+  busy = true;
+  renderChooserButtons();
+  el("status").textContent = "";
+  try {
+    const result = await chooseExitnodeRole(role, invitation);
+    el("status").textContent = text[result] || "";
+    el("inviteButton").hidden = result !== "invite_needed" && result !== "invalid_invite";
+  } catch (_) {
+    el("status").textContent = text.launch_error;
+  } finally {
+    busy = false;
+    renderChooserButtons();
+  }
+}
+el("owner").onclick = () => choose("owner");
+el("ownerLAN").onclick = () => choose("owner-lan");
+el("client").onclick = () => choose("client");
+el("inviteButton").onclick = () => el("invite").click();
+el("invite").onchange = async () => {
+  const file = el("invite").files[0];
+  el("invite").value = "";
+  if (!file) return;
+  if (file.size > 8192) {
+    el("status").textContent = text.invalid_invite;
+    return;
+  }
+  try {
+    await choose("owner", await file.text());
+  } catch (_) {
+    el("status").textContent = text.invalid_invite;
+  }
+};
+refreshUpdate();
+setInterval(refreshUpdate, 400);
+</script>
+</body>
+</html>

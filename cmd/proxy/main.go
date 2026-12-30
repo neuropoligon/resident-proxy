@@ -30,7 +30,13 @@ func main() {
 	initConsole()
 	log.SetFlags(log.Ltime)
 
+	if handleWindowsUpdateCommand(os.Args[1:]) {
+		return
+	}
 	if len(os.Args) < 2 {
+		if runRoleChooser() {
+			return
+		}
 		usage()
 	}
 
@@ -140,12 +146,17 @@ func runAgent(args []string) {
 	var cfg agent.Config
 	fs.StringVar(&cfg.RelayAddr, "relay", "", "адрес шлюза host:port (обязателен)")
 	fs.StringVar(&cfg.Token, "token", "", "токен агента")
+	fs.BoolVar(&cfg.LANOnly, "lan-only", false, "start a local network node without a VPS")
+	fs.StringVar(&cfg.LANAddr, "lan-address", "", "LAN listen address (private IPv4:port)")
+	fs.StringVar(&cfg.VPN.Interface, "vpn-interface", "", "Linux VPN adapter for VPN-only egress")
+	fs.StringVar(&cfg.VPN.DNS, "vpn-dns", "", "Linux numeric VPN DNS address for VPN-only egress")
 	tokenFile := fs.String("token-file", "", "файл с токеном (вместо -token)")
 	fs.StringVar(&cfg.Name, "name", "", "имя узла; по умолчанию имя компьютера")
 	fs.StringVar(&cfg.UIAddr, "ui", "127.0.0.1:17890", "адрес локальной панели")
 	openWindow := true
 	fs.BoolVar(&openWindow, "open", true, "открывать окно при запуске")
 	fs.BoolVar(&cfg.TrayMode, "tray", false, "запускать только в трее, без окна")
+	fs.BoolVar(&cfg.StartDisabled, "start-disabled", false, "wait for explicit volunteer opt-in before sharing")
 	fs.StringVar(&cfg.PublicSocks, "public-socks", "", "адрес SOCKS для приглашений, например cdn.example.com:2084")
 	fs.StringVar(&cfg.AllowPorts, "ports", "80,443", "разрешённые порты через запятую или any")
 	fs.Int64Var(&cfg.QuotaMB, "quota-mb", 0, "суточная квота трафика, МБ (0 = без лимита)")
@@ -193,8 +204,12 @@ func runAgent(args []string) {
 		}
 		cfg.Token = strings.TrimSpace(string(b))
 	}
-	if cfg.RelayAddr == "" || cfg.Token == "" {
-		fmt.Fprintln(os.Stderr, "нужны -relay и -token (или -token-file)")
+	if cfg.LANOnly {
+		if cfg.RelayAddr != "" || cfg.Token != "" || cfg.PublicSocks != "" || cfg.Insecure || cfg.NoTLS {
+			log.Fatal("LAN mode requires a standalone configuration")
+		}
+	} else if cfg.LANAddr != "" || cfg.RelayAddr == "" || cfg.Token == "" {
+		fmt.Fprintln(os.Stderr, "нужны -relay и -token (или -token-file), либо -lan-only")
 		os.Exit(2)
 	}
 	cfg.Version = buildinfo.Version
@@ -262,6 +277,7 @@ func runClient(args []string) {
 	uiMode := fs.Bool("ui", false, "открыть окно клиента")
 	invite := fs.String("invite", "", "импортировать приглашение и подключиться")
 	trayMode := fs.Bool("tray", false, "открыть только в трее, без окна")
+	routePreview := fs.Bool("windows-route-preview", false, "enable the Windows Sandbox route preview")
 	_ = fs.Parse(args)
 
 	if cfg.Key == "" && *keyFile != "" {
@@ -272,8 +288,8 @@ func runClient(args []string) {
 		cfg.Key = strings.TrimSpace(string(b))
 	}
 
-	if *uiMode || *invite != "" || *trayMode || (cfg.Server == "" && cfg.Key == "") {
-		runClientGUI(cfg, *invite, *trayMode)
+	if *uiMode || *invite != "" || *trayMode || *routePreview || (cfg.Server == "" && cfg.Key == "") {
+		runClientGUI(cfg, *invite, *trayMode, *routePreview)
 		return
 	}
 
@@ -286,8 +302,8 @@ func runClient(args []string) {
 	}
 }
 
-// GPT: Open the Linux panel through the private launcher when a system route is installed.
-func runClientGUI(cfg client.Config, invite string, trayMode bool) {
+// GPT: Keep the private route launcher for both Windows and Linux panel openings.
+func runClientGUI(cfg client.Config, invite string, trayMode, routePreview bool) {
 	path := ""
 	if dir, err := os.UserCacheDir(); err == nil {
 		_ = os.MkdirAll(filepath.Join(dir, "exitnode"), 0o700)
@@ -295,9 +311,11 @@ func runClientGUI(cfg client.Config, invite string, trayMode bool) {
 	}
 
 	mgr := client.NewManager(log.Default())
-	app := clientui.NewApp(mgr, path, log.Default())
+	app := clientui.NewApp(mgr, path, log.Default(), routePreview)
 
 	switch {
+	case routePreview:
+		// The preview imports its invitation through the private route panel.
 	case invite != "":
 		if err := app.Import(invite); err != nil {
 			log.Printf("приглашение: %v", err)
@@ -308,7 +326,6 @@ func runClientGUI(cfg client.Config, invite string, trayMode bool) {
 		_ = app.Connect("", "") // сохранённое приглашение
 	}
 
-	url := "http://127.0.0.1:17893/"
 	panelReady := make(chan string, 1)
 	onReady := func(u string) {
 		panelReady <- u
@@ -325,8 +342,8 @@ func runClientGUI(cfg client.Config, invite string, trayMode bool) {
 	}()
 
 	// GPT: на Linux показываем иконку в трее с меню вместо простой вкладки браузера.
+	url := <-panelReady
 	if runtime.GOOS != "windows" {
-		url = <-panelReady
 		if trayMode {
 			log.Printf("клиент работает; остановите Ctrl+C")
 			select {}

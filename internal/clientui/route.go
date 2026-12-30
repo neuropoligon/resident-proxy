@@ -35,8 +35,22 @@ const (
 
 var routeFakeIP = netip.MustParsePrefix("198.19.255.248/29")
 
+type routeBackend interface {
+	status() systemRouteView
+	execute(context.Context, routeAction) string
+	close()
+}
+
+type routeAction struct {
+	Action  string
+	Invite  *routeprofile.Invitation
+	Domain  string
+	Program string
+}
+
 type systemRoute struct {
 	origin, token string
+	backend       routeBackend
 	action        sync.Mutex
 	mu            sync.Mutex
 	probe         routeProbe
@@ -51,43 +65,68 @@ type routeProbe struct {
 }
 
 type systemRouteView struct {
-	Domain    string            `json:"domain"`
-	Owner     string            `json:"owner"`
-	State     string            `json:"state"`
-	Enabled   bool              `json:"enabled"`
-	Probe     string            `json:"probe,omitempty"`
-	CheckedAt string            `json:"checked_at,omitempty"`
-	Policy    *invitePolicyView `json:"policy,omitempty"`
+	Preview          bool              `json:"preview,omitempty"`
+	ManagedOnly      bool              `json:"managed_only,omitempty"`
+	LANAddress       string            `json:"lan_address,omitempty"`
+	Domain           string            `json:"domain"`
+	Owner            string            `json:"owner"`
+	State            string            `json:"state"`
+	Enabled          bool              `json:"enabled"`
+	Probe            string            `json:"probe,omitempty"`
+	CheckedAt        string            `json:"checked_at,omitempty"`
+	Policy           *invitePolicyView `json:"policy,omitempty"`
+	Programs         []string          `json:"programs,omitempty"`
+	AppProxy         string            `json:"app_proxy,omitempty"`
+	AppProxyPassword string            `json:"app_proxy_password,omitempty"`
 }
 
 type routeUnitState struct {
 	load, active, invocation string
 }
 
-// GPT: Read only display settings from the root-owned system route configuration.
-func openSystemRoute(origin string) (*systemRoute, error) {
-	if runtime.GOOS != "linux" {
-		return nil, nil
+// GPT: Share the private panel between the Linux route and the Windows Sandbox preview.
+func openSystemRoute(origin string, preview bool, logger *log.Logger) (*systemRoute, error) {
+	if !preview && runtime.GOOS != "windows" {
+		if runtime.GOOS != "linux" {
+			return nil, nil
+		}
+		_, err := routeprofile.ReadSettings(routeprofile.Path)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
-	_, err := routeprofile.ReadSettings(routeprofile.Path)
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	route := &systemRoute{origin: origin}
 	var token [32]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return nil, err
 	}
-	route.token = hex.EncodeToString(token[:])
+	route := &systemRoute{origin: origin, token: hex.EncodeToString(token[:])}
+	if preview || runtime.GOOS == "windows" {
+		backend, err := openWindowsRoute(&route.action, logger, preview)
+		if err != nil {
+			return nil, err
+		}
+		route.backend = backend
+	}
 	return route, nil
 }
 
 // GPT: Open the panel from a private launcher so its token stays out of browser arguments.
 func (route *systemRoute) launcher() (string, func(), error) {
-	dir, err := os.MkdirTemp(os.Getenv("XDG_RUNTIME_DIR"), "exitnode-panel-")
+	root := os.Getenv("XDG_RUNTIME_DIR")
+	if route.backend != nil && route.backend.status().ManagedOnly {
+		local, err := os.UserCacheDir()
+		if err != nil {
+			return "", nil, err
+		}
+		root = filepath.Join(local, "exitnode")
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			return "", nil, err
+		}
+	}
+	dir, err := os.MkdirTemp(root, "exitnode-panel-")
 	if err != nil {
 		return "", nil, err
 	}
@@ -99,7 +138,11 @@ func (route *systemRoute) launcher() (string, func(), error) {
 		cleanup()
 		return "", nil, err
 	}
-	return (&url.URL{Scheme: "file", Path: path}).String(), cleanup, nil
+	filePath := filepath.ToSlash(path)
+	if !strings.HasPrefix(filePath, "/") {
+		filePath = "/" + filePath
+	}
+	return (&url.URL{Scheme: "file", Path: filePath}).String(), cleanup, nil
 }
 
 func readRouteUnits(ctx context.Context) (map[string]routeUnitState, error) {
@@ -208,7 +251,12 @@ func (route *systemRoute) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method == http.MethodGet {
-		view, _ := route.status(r.Context())
+		var view systemRouteView
+		if route.backend != nil {
+			view = route.backend.status()
+		} else {
+			view, _ = route.status(r.Context())
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(view)
 		return
@@ -220,11 +268,7 @@ func (route *systemRoute) serve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	var body struct {
-		Action string
-		Invite *routeprofile.Invitation
-		Domain string
-	}
+	var body routeAction
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil {
 		http.Error(w, "bad_request", http.StatusBadRequest)
 		return
@@ -235,6 +279,18 @@ func (route *systemRoute) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	defer route.action.Unlock()
 
+	if route.backend != nil {
+		if body.Action == "start" || body.Action == "stop" || body.Action == "pick_app" {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		}
+		if code := route.backend.execute(r.Context(), body); code != "" {
+			http.Error(w, code, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+		return
+	}
 	switch body.Action {
 	case "start", "stop":
 		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
@@ -282,13 +338,13 @@ func (route *systemRoute) serve(w http.ResponseWriter, r *http.Request) {
 var routeJS []byte
 
 // GPT: Register the desktop route controls only when a private launcher is available.
-func bindSystemRoute(mux *http.ServeMux, panelURL string, logger *log.Logger) (string, func()) {
+func bindSystemRoute(mux *http.ServeMux, panelURL string, logger *log.Logger, preview bool) (string, func()) {
 	mux.HandleFunc("/system-route.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(routeJS)
 	})
-	route, err := openSystemRoute(strings.TrimSuffix(panelURL, "/"))
+	route, err := openSystemRoute(strings.TrimSuffix(panelURL, "/"), preview, logger)
 	if err != nil {
 		logger.Printf("system route unavailable: %v", err)
 	}
@@ -298,8 +354,18 @@ func bindSystemRoute(mux *http.ServeMux, panelURL string, logger *log.Logger) (s
 	launcher, cleanup, err := route.launcher()
 	if err != nil {
 		logger.Printf("system route launcher unavailable: %v", err)
+		if route.backend != nil {
+			route.backend.close()
+		}
 		return panelURL, func() {}
 	}
 	mux.HandleFunc("/api/system-route", route.serve)
-	return launcher, cleanup
+	return launcher, func() {
+		cleanup()
+		if route.backend != nil {
+			route.action.Lock()
+			defer route.action.Unlock()
+			route.backend.close()
+		}
+	}
 }

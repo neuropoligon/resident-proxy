@@ -174,7 +174,29 @@
   footer { color: var(--muted); font-size: 10.5px; margin-top: 12px; line-height: 1.5; }
   footer b { color: var(--text); font-weight: 500; }
 
+  /* GPT: Keep the DNS input aligned with the VPN selector and its refresh action. */
+  .egress-vpn-fields {
+    display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    gap: 10px 16px; margin: 10px 0;
+  }
+  .egress-vpn-field { display: grid; gap: 4px; min-width: 0; }
+  .egress-vpn-interface { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  #egressVPNInterface, #egressVPNDNS, #egressVPNRefresh { min-width: 0; height: 36px; }
+  #egressVPNInterface { width: 100%; }
+  #egressVPNRefresh { white-space: nowrap; }
+  #egressVPNListStatus:empty { display: none; }
+  #egressCheckHost { min-width: 0; }
+  #egressCheckResult { overflow-wrap: anywhere; }
+  #egressManualVPN { cursor: pointer; margin-top: 8px; }
+  #egressVPNFinder { margin-top: 12px; }
+  #egressFinderHint { margin: 0 0 6px; }
+  #egressVPNChoiceRow:not([hidden]) { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  #egressVPNChoice { min-width: 0; max-width: 100%; }
+
   @media (max-width: 560px) {
+    .egress-vpn-fields { grid-template-columns: minmax(0, 1fr); }
+    .egress-check-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; }
+    .egress-check-row > label { grid-column: 1 / -1; }
     .stats, .res, .fields3 { grid-template-columns: 1fr; }
     .userHead { grid-template-columns: 1fr auto; }
     .userKey, .userSpend { display: none; }
@@ -183,7 +205,7 @@
     .hide-sm { display: none; }
     .target { max-width: 150px; }
   }
-#egressMode { color-scheme: dark; background: #171b22; color: inherit; border: 1px solid #343a45; border-radius: 6px; padding: 7px; }
+#egressMode, #egressVPNInterface, #egressCheckHost, #egressVPNChoice { color-scheme: dark; background: #171b22; color: inherit; border: 1px solid #343a45; border-radius: 6px; padding: 7px; }
 .build-version { display: block; text-align: right; margin-top: 4px; font-variant-numeric: tabular-nums; }
 </style>
 </head>
@@ -192,7 +214,7 @@
 
   <header>
     <div class="brand">Узел выхода</div>
-    <div class="who">узел <b id="nodeName">—</b> · шлюз <b id="relayAddr">—</b></div>
+    <div class="who">узел <b id="nodeName">—</b> · <span id="relayLabel">шлюз</span> <b id="relayAddr">—</b></div>
     <div class="status"><span id="statusDot" class="dot"></span><span id="statusText">проверка…</span></div>
   </header>
 
@@ -273,7 +295,7 @@
       <div id="newKeyBox" class="newKey" hidden>
         <div class="label">Ключ для коллеги</div>
         <div class="keyRow"><code id="newKeyValue"></code><button id="copyKey" class="ghost">Копировать</button></div>
-        <small>Передайте ключ лично. Коллега запустит: <code>exitnode-client.exe client -server АДРЕС -key КЛЮЧ -tls</code></small>
+        <small id="newKeyHint">Передайте ключ лично. Коллега запустит: <code>exitnode-client.exe client -server АДРЕС -key КЛЮЧ -tls</code></small>
       </div>
     </div>
 
@@ -282,16 +304,62 @@
   </section>
 
   <section id="tab-settings" class="tab">
+    <div class="card" id="lanSettings" hidden>
+      <div class="label" id="lanTitle"></div>
+      <label class="note" id="lanLabel" for="lanInput"></label>
+      <div class="row">
+        <input id="lanInput" type="text" placeholder="192.168.1.10:2085" maxlength="21">
+        <button id="lanApply" class="ghost"></button>
+      </div>
+      <div class="note" id="lanNote"></div>
+      <div class="note" id="lanError" role="status"></div>
+    </div>
     <div class="card" id="egressSettings" hidden>
       <label class="label" id="egressTitle" for="egressMode"></label>
       <div class="row">
-        <select id="egressMode"><option value="system"></option><option value="direct"></option></select>
+        <select id="egressMode"><option value="system"></option><option value="direct"></option><option value="vpn"></option></select>
+      </div>
+      <details id="egressVPNFields" hidden>
+        <summary class="label" id="egressManualVPN"></summary>
+        <div class="egress-vpn-fields">
+          <div class="egress-vpn-field">
+            <label class="label" id="egressVPNLabel" for="egressVPNInterface"></label>
+            <div class="egress-vpn-interface">
+              <select id="egressVPNInterface"></select>
+              <button id="egressVPNRefresh" class="ghost"></button>
+            </div>
+          </div>
+          <div class="egress-vpn-field">
+            <label class="label" id="egressVPNDNSLabel" for="egressVPNDNS"></label>
+            <input id="egressVPNDNS" type="text" maxlength="45" autocomplete="off" spellcheck="false">
+          </div>
+        </div>
+        <div class="note" id="egressVPNListStatus" role="status"></div>
+      </details>
+      <div class="row">
         <button id="egressApply" class="ghost" disabled></button>
+        <span class="note" id="egressSaveStatus" role="status"></span>
       </div>
       <div class="note" id="egressNote"></div>
       <div class="note" id="egressLast" role="status"></div>
+      <div class="row egress-check-row">
+        <label class="label" id="egressCheckLabel" for="egressCheckHost"></label>
+        <select id="egressCheckHost" disabled></select>
+        <button id="egressCheck" class="ghost" disabled></button>
+      </div>
+      <div id="egressCheckHint" class="note"></div>
+      <div id="egressCheckResult" class="note" role="status"></div>
+      <div id="egressVPNFinder" hidden>
+        <p id="egressFinderHint" class="note"></p>
+        <button id="egressFindVPN" class="ghost" disabled></button>
+        <div id="egressFinderStatus" class="note" role="status"></div>
+        <div id="egressVPNChoiceRow" hidden>
+          <select id="egressVPNChoice" hidden aria-labelledby="egressFinderStatus"></select>
+          <button id="egressUseVPN" class="ghost" disabled></button>
+        </div>
+      </div>
     </div>
-    <div class="card">
+    <div class="card" id="autostartSettings">
       <div class="label">Запуск</div>
       <div class="checks">
         <label class="check">
@@ -351,6 +419,7 @@
 const $ = (id) => document.getElementById(id);
 
 const T = {
+  gateway: "\u0448\u043b\u044e\u0437",
   titleOn: "Доступ включён",
   titleOff: "Доступ выключен",
   titleUnknown: "Состояние доступа неизвестно",
@@ -563,7 +632,10 @@ function buildUser(k) {
   const invite = el("button", "ghost", "Пригласить");
   invite.addEventListener("click", async () => {
     const res = await post("/api/keys/invite", { id: k.id });
-    if (!res || res.error) return;
+    if (!res || res.error) {
+      if (res?.error === "lan_address_required") saved.textContent = lanText.lan_address_required;
+      return;
+    }
     const blob = new Blob([JSON.stringify(res, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
@@ -731,14 +803,16 @@ function renderAccess(s) {
     return;
   }
 
-  setStatus(s.connected ? "on" : "warn", s.connected ? T.connected : T.connecting);
-  if (btn.dataset.enabled === "") btn.disabled = false;
+  const ready = s.lan_only ? Boolean(s.lan_address) : s.connected;
+  const banner = s.lan_only ? (ready ? lanText.ready : lanText.pending) : (ready ? T.connected : T.connecting);
+  setStatus(ready ? "on" : "warn", banner);
+  btn.disabled = Boolean(s.lan_only && !ready);
   btn.dataset.enabled = s.enabled ? "1" : "0";
   btn.textContent = s.enabled ? T.btnOn : T.btnOff;
   btn.classList.toggle("off", !s.enabled);
   $("heroTitle").textContent = s.enabled ? T.titleOn : T.titleOff;
   let detail = T.subOff;
-  if (s.enabled) detail = s.connected ? T.subOn : T.subWaiting;
+  if (s.enabled) detail = ready ? T.subOn : T.subWaiting;
   $("heroSub").textContent = detail;
 }
 
@@ -760,7 +834,8 @@ async function poll() {
   }
 
   $("nodeName").textContent = s.name || "—";
-  $("relayAddr").textContent = s.relay || "—";
+  $("relayAddr").textContent = s.lan_address || s.relay || "—";
+  renderLAN(s);
   $("nodeInfo").textContent = "узел " + (s.name || "—") + ", шлюз " + (s.relay || "—") + ", лимит подключений " + s.max_sessions + ", версия " + (s.version || "—");
   currentVersion = s.version || "";
   $("buildVersion").textContent = currentVersion ? "v" + currentVersion : "";
@@ -852,5 +927,7 @@ poll();
 setInterval(poll, 1000);
 </script>
 <script src="/egress.js"></script>
+<script src="/vpn-finder.js"></script>
+<script src="/lan.js"></script>
 </body>
 </html>

@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package egress
 
@@ -7,7 +7,8 @@ import (
 	"net/netip"
 )
 
-func Supported() bool { return false }
+func Supported() bool       { return false }
+func DirectSupported() bool { return false }
 
 func lookup(netip.Addr) Route { return Route{Kind: Unknown} }
 

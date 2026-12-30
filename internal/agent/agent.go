@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -36,22 +37,26 @@ import (
 const dayLayout = "2006-01-02"
 
 type Config struct {
-	RelayAddr   string
-	ServerName  string
-	Token       string
-	Name        string
-	UIAddr      string
-	AllowPorts  string
-	MaxSessions int
-	TrayMode    bool
-	Insecure    bool
-	NoTLS       bool
-	QuotaMB     int64
-	RateKBps    int64
-	Domains     string
-	PublicSocks string
-	Version     string
-	OnReady     func(url string)
+	RelayAddr     string
+	LANOnly       bool
+	LANAddr       string
+	VPN           egress.VPNConfig
+	ServerName    string
+	Token         string
+	Name          string
+	UIAddr        string
+	AllowPorts    string
+	MaxSessions   int
+	TrayMode      bool
+	StartDisabled bool
+	Insecure      bool
+	NoTLS         bool
+	QuotaMB       int64
+	RateKBps      int64
+	Domains       string
+	PublicSocks   string
+	Version       string
+	OnReady       func(url string)
 }
 
 type Agent struct {
@@ -69,15 +74,18 @@ type Agent struct {
 
 	stateMu       sync.Mutex
 	streams       map[*agentStream]struct{}
+	lan           *lanListener
 	keys          []limits.AccessKey
 	defaultLimits limits.Values
 	limiters      map[string]*rate.Limiter
 	limPath       string
 	limDirty      bool
 	egressMode    string
+	egressVPN     egress.VPNConfig
 	egressPath    string
 	egressLast    *protocol.EgressObservation
 	egressByKey   map[string]*protocol.EgressObservation
+	routeCheck    *routeCheck
 
 	mu   sync.Mutex
 	sess *yamux.Session
@@ -112,16 +120,20 @@ func New(cfg Config, logger *log.Logger) (*Agent, error) {
 
 	if a.limPath != "" {
 		a.egressPath = filepath.Join(filepath.Dir(a.limPath), "egress-mode")
+		if cfg.LANOnly {
+			a.limPath = filepath.Join(filepath.Dir(a.limPath), "lan-agent-state.json")
+		}
 	}
-	a.egressMode, err = egress.Load(a.egressPath)
+	settings, err := egress.LoadSettings(a.egressPath, cfg.VPN)
 	if err != nil {
-		return nil, fmt.Errorf("load egress mode: %w", err)
+		return nil, fmt.Errorf("load egress settings: %w", err)
 	}
+	a.egressMode, a.egressVPN = settings.Mode, settings.VPN
 
 	migrated := false
 	if a.limPath != "" {
 		st, err := limits.Load(a.limPath)
-		if err != nil && a.limPath != legacyStatePath() {
+		if err != nil && !cfg.LANOnly && a.limPath != legacyStatePath() {
 			if old, oldErr := limits.Load(legacyStatePath()); oldErr == nil {
 				st, err = old, nil
 				migrated = true
@@ -163,13 +175,23 @@ func isZeroValues(v limits.Values) bool {
 	return v.QuotaMB == 0 && v.QuotaMonthMB == 0 && v.RateKBps == 0 && v.Domains == ""
 }
 
+// GPT: A newly selected volunteer role waits for an explicit enable action.
 func (a *Agent) Run() error {
-	a.enabled.Store(true)
-
-	go a.tickLoop()
-	go a.connectLoop()
+	if a.cfg.LANOnly {
+		defer a.closeLAN()
+		if a.cfg.LANAddr != "" {
+			if err := a.SetLAN(a.cfg.LANAddr); err != nil {
+				return err
+			}
+		}
+	}
+	a.SetEnabled(!a.cfg.StartDisabled)
 
 	onReady := func(url string) {
+		go a.tickLoop()
+		if !a.cfg.LANOnly {
+			go a.connectLoop()
+		}
 		a.log.Printf("панель: %s", url)
 		if a.cfg.OnReady != nil {
 			a.cfg.OnReady(url)
@@ -331,6 +353,17 @@ func (a *Agent) session() *yamux.Session {
 // затем соединяется с целью и передаёт байты.
 // #GPT: принимаем только E2E-запросы и отслеживаем их с начала рукопожатия.
 func (a *Agent) handleStream(st *yamux.Stream) {
+	a.handleConnection(st, readRelayRequest)
+}
+
+func readRelayRequest(reader *bufio.Reader) (protocol.OpenRequest, error) {
+	var req protocol.OpenRequest
+	err := protocol.ReadJSON(reader, &req)
+	return req, err
+}
+
+// GPT: Share admission, owner controls and E2E handling between LAN and VPS.
+func (a *Agent) handleConnection(st net.Conn, readRequest func(*bufio.Reader) (protocol.OpenRequest, error)) {
 	n := a.inFlight.Add(1)
 	defer a.inFlight.Add(-1)
 	defer st.Close()
@@ -348,8 +381,8 @@ func (a *Agent) handleStream(st *yamux.Stream) {
 	}
 	defer a.finishStream(flow)
 
-	var req protocol.OpenRequest
-	if err := protocol.ReadJSON(bc.R, &req); err != nil {
+	req, err := readRequest(bc.R)
+	if err != nil {
 		return
 	}
 
@@ -429,23 +462,26 @@ func (a *Agent) serveE2E(bc *protocol.BufConn, flow *agentStream, req protocol.O
 	overQuota := key.OverQuota()
 	domains := key.Limits.Domains
 	limiter := a.limiterForLocked(flow.keyID)
-	mode := a.egressModeLocked()
+	settings := a.egressSettingsLocked()
 	a.stateMu.Unlock()
 	if overQuota {
 		a.log.Printf("e2e: traffic quota exhausted")
 		return
 	}
 
-	addr, err := a.guard.Resolve(ctx, inner.Host, inner.Port, domains)
+	addr, dnsRoute, err := a.resolveEgress(ctx, inner.Host, inner.Port, domains, settings)
 	if err != nil {
+		if errors.Is(err, egress.ErrVPNUnavailable) {
+			a.recordEgress(flow, inner.Host, inner.Port, dnsRoute, "blocked")
+		}
 		a.log.Printf("e2e отклонено: %v", err)
 		return
 	}
 
-	target, route, err := egress.Dial(ctx, mode, addr)
+	target, route, err := egress.DialWithVPN(ctx, settings.Mode, addr, settings.VPN)
 	if err != nil {
 		outcome := "failed"
-		if errors.Is(err, egress.ErrDirectUnavailable) {
+		if errors.Is(err, egress.ErrDirectUnavailable) || errors.Is(err, egress.ErrVPNUnavailable) {
 			outcome = "blocked"
 		}
 		a.recordEgress(flow, inner.Host, inner.Port, route, outcome)
@@ -457,8 +493,8 @@ func (a *Agent) serveE2E(bc *protocol.BufConn, flow *agentStream, req protocol.O
 		return
 	}
 	a.recordEgress(flow, inner.Host, inner.Port, route, "connected")
-	if mode == egress.Direct {
-		go a.watchDirect(flow, addr, inner.Host, inner.Port, route)
+	if settings.Mode == egress.Direct || settings.Mode == egress.VPN {
+		go a.watchPinnedEgress(flow, addr, inner.Host, inner.Port, route)
 	}
 	if tc, ok := target.(*net.TCPConn); ok {
 		_ = tc.SetKeepAlive(true)
@@ -489,28 +525,43 @@ func (a *Agent) serveE2E(bc *protocol.BufConn, flow *agentStream, req protocol.O
 		sess.ID, humanBytes(sess.In()), humanBytes(sess.Out()))
 }
 
-// Info реализует ui.Controller.
+// GPT: Snapshot the saved route and the allowed destinations for the panel.
 func (a *Agent) Info() ui.Info {
-	mode, last := a.currentEgress()
+	a.stateMu.Lock()
+	settings, last, checkHosts := a.egressSettingsLocked(), a.egressLast, a.routeCheckHostsLocked()
+	a.stateMu.Unlock()
+	address, subnet := a.lanStatus()
 	return ui.Info{
-		Name:            a.cfg.Name,
-		Relay:           a.cfg.RelayAddr,
-		Connected:       a.connected(),
-		Enabled:         a.enabled.Load(),
-		Since:           a.started,
-		MaxSessions:     a.cfg.MaxSessions,
-		PublicSocks:     a.cfg.PublicSocks,
-		Version:         a.cfg.Version,
-		CanAutostart:    desktop.AutostartSupported(),
-		EgressMode:      mode,
-		EgressSupported: egress.Supported(),
-		LastEgress:      last,
+		LANOnly:               a.cfg.LANOnly,
+		LANAddr:               address,
+		LANSubnet:             subnet,
+		Name:                  a.cfg.Name,
+		Relay:                 a.cfg.RelayAddr,
+		Connected:             a.connected(),
+		Enabled:               a.enabled.Load(),
+		Since:                 a.started,
+		MaxSessions:           a.cfg.MaxSessions,
+		PublicSocks:           a.cfg.PublicSocks,
+		Version:               a.cfg.Version,
+		CanAutostart:          !a.cfg.LANOnly && desktop.AutostartSupported(),
+		EgressMode:            settings.Mode,
+		EgressSupported:       vpnModeAvailable(settings.VPN),
+		EgressDirectSupported: egress.DirectSupported(),
+		VPNConfigurable:       egress.CanConfigureVPN(),
+		VPNInterface:          settings.VPN.Interface,
+		VPNDNS:                settings.VPN.DNS,
+		LastEgress:            last,
+		EgressCheckHosts:      checkHosts,
 	}
 }
 
 // #GPT: выключение отменяет все потоки, включая те, которые ещё открываются.
 func (a *Agent) SetEnabled(v bool) {
 	a.stateMu.Lock()
+	if v && a.cfg.LANOnly && a.lan == nil {
+		a.stateMu.Unlock()
+		return
+	}
 	a.enabled.Store(v)
 	if !v {
 		for flow := range a.streams {
@@ -530,7 +581,13 @@ func (a *Agent) AgentInvite() (relay, token, publicSocks string) {
 // Autostart показывает и меняет запись в автозагрузке Windows.
 func (a *Agent) Autostart() bool { return desktop.AutostartEnabled() }
 
-func (a *Agent) SetAutostart(v bool) error { return desktop.SetAutostart(v) }
+// GPT: The standalone LAN node requires an explicit listen address at each launch.
+func (a *Agent) SetAutostart(v bool) error {
+	if a.cfg.LANOnly {
+		return errors.New("lan_autostart_disabled")
+	}
+	return desktop.SetAutostart(v)
+}
 
 // Keys отдаёт панели список пользователей. Значения ключей замаскированы.
 func (a *Agent) Keys() []ui.KeyView {
@@ -605,6 +662,7 @@ func (a *Agent) AddKey(label string) (ui.KeyView, error) {
 
 // RemoveKey отзывает ключ: шлюз перестаёт пускать его владельца.
 // #GPT: закрываем потоки отозванного ключа под тем же замком, который защищает допуск.
+// GPT: Also stop a diagnostic when this key supplied its last matching allowlist entry.
 func (a *Agent) RemoveKey(id string) error {
 	a.stateMu.Lock()
 	found := -1
@@ -616,6 +674,7 @@ func (a *Agent) RemoveKey(id string) error {
 	}
 	if found >= 0 {
 		a.keys = append(a.keys[:found], a.keys[found+1:]...)
+		a.cancelDisallowedRouteCheckLocked()
 		delete(a.limiters, id)
 		delete(a.egressByKey, id)
 		for flow := range a.streams {
@@ -638,6 +697,7 @@ func (a *Agent) RemoveKey(id string) error {
 }
 
 // SetKeyLimits применяет сайты, квоты и скорость конкретного пользователя.
+// GPT: Cancel a running route check if its host is removed from the allowlist.
 func (a *Agent) SetKeyLimits(id string, v ui.KeyLimits) (ui.KeyView, error) {
 	norm := limits.Normalize(limits.Values{
 		QuotaMB:      v.QuotaMB,
@@ -654,6 +714,7 @@ func (a *Agent) SetKeyLimits(id string, v ui.KeyLimits) (ui.KeyView, error) {
 	}
 	key := &a.keys[idx]
 	key.Limits = norm
+	a.cancelDisallowedRouteCheckLocked()
 	key.QuotaNotified = false
 	if l, ok := a.limiters[id]; ok {
 		applyRate(l, norm.RateKBps)

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"exitnode/internal/egress"
 	"exitnode/internal/monitor"
 	"exitnode/internal/protocol"
 	"exitnode/internal/update"
@@ -22,18 +23,26 @@ var indexHTML []byte
 
 // Info — состояние агента, которое панель показывает в шапке.
 type Info struct {
-	Name            string
-	Relay           string
-	Connected       bool
-	Enabled         bool
-	Since           time.Time
-	MaxSessions     int
-	PublicSocks     string
-	Version         string
-	CanAutostart    bool
-	EgressMode      string
-	EgressSupported bool
-	LastEgress      *protocol.EgressObservation
+	LANOnly               bool
+	LANAddr               string
+	LANSubnet             string
+	Name                  string
+	Relay                 string
+	Connected             bool
+	Enabled               bool
+	Since                 time.Time
+	MaxSessions           int
+	PublicSocks           string
+	Version               string
+	CanAutostart          bool
+	EgressMode            string
+	EgressSupported       bool
+	EgressDirectSupported bool
+	VPNConfigurable       bool
+	VPNInterface          string
+	VPNDNS                string
+	LastEgress            *protocol.EgressObservation
+	EgressCheckHosts      []string
 }
 
 // KeyView — пользователь (ключ) с его лимитами и расходом.
@@ -65,6 +74,9 @@ type Controller interface {
 	Info() Info
 	SetEnabled(bool)
 	SetEgressMode(string) error
+	SetEgressSettings(context.Context, string, egress.VPNConfig) error
+	CheckEgress(context.Context, string) EgressCheckResult
+	FindVPN(context.Context, string) VPNFinderResult
 	KillAll()
 	Keys() []KeyView
 	AddKey(string) (KeyView, error)
@@ -77,29 +89,37 @@ type Controller interface {
 }
 
 type state struct {
-	EgressMode      string                      `json:"egress_mode"`
-	EgressSupported bool                        `json:"egress_supported"`
-	LastEgress      *protocol.EgressObservation `json:"last_egress,omitempty"`
-	Name            string                      `json:"name"`
-	Relay           string                      `json:"relay"`
-	Connected       bool                        `json:"connected"`
-	Enabled         bool                        `json:"enabled"`
-	Uptime          int64                       `json:"uptime"`
-	MaxSessions     int                         `json:"max_sessions"`
-	Keys            []KeyView                   `json:"keys"`
-	Autostart       bool                        `json:"autostart"`
-	CanAutostart    bool                        `json:"can_autostart"`
-	Version         string                      `json:"version"`
-	Sessions        []monitor.SessionSnapshot   `json:"sessions"`
-	InRate          float64                     `json:"in_rate"`
-	OutRate         float64                     `json:"out_rate"`
-	TotalIn         uint64                      `json:"total_in"`
-	TotalOut        uint64                      `json:"total_out"`
-	History         []float64                   `json:"history"`
-	CPUProc         float64                     `json:"cpu_proc"`
-	RSSMB           float64                     `json:"rss_mb"`
-	CPUSys          float64                     `json:"cpu_sys"`
-	MemSys          float64                     `json:"mem_sys"`
+	LANOnly               bool                        `json:"lan_only,omitempty"`
+	LANAddr               string                      `json:"lan_address,omitempty"`
+	LANSubnet             string                      `json:"lan_subnet,omitempty"`
+	EgressMode            string                      `json:"egress_mode"`
+	EgressSupported       bool                        `json:"egress_supported"`
+	EgressDirectSupported bool                        `json:"egress_direct_supported"`
+	VPNConfigurable       bool                        `json:"vpn_configurable,omitempty"`
+	VPNInterface          string                      `json:"vpn_interface,omitempty"`
+	VPNDNS                string                      `json:"vpn_dns,omitempty"`
+	LastEgress            *protocol.EgressObservation `json:"last_egress,omitempty"`
+	EgressCheckHosts      []string                    `json:"egress_check_hosts,omitempty"`
+	Name                  string                      `json:"name"`
+	Relay                 string                      `json:"relay"`
+	Connected             bool                        `json:"connected"`
+	Enabled               bool                        `json:"enabled"`
+	Uptime                int64                       `json:"uptime"`
+	MaxSessions           int                         `json:"max_sessions"`
+	Keys                  []KeyView                   `json:"keys"`
+	Autostart             bool                        `json:"autostart"`
+	CanAutostart          bool                        `json:"can_autostart"`
+	Version               string                      `json:"version"`
+	Sessions              []monitor.SessionSnapshot   `json:"sessions"`
+	InRate                float64                     `json:"in_rate"`
+	OutRate               float64                     `json:"out_rate"`
+	TotalIn               uint64                      `json:"total_in"`
+	TotalOut              uint64                      `json:"total_out"`
+	History               []float64                   `json:"history"`
+	CPUProc               float64                     `json:"cpu_proc"`
+	RSSMB                 float64                     `json:"rss_mb"`
+	CPUSys                float64                     `json:"cpu_sys"`
+	MemSys                float64                     `json:"mem_sys"`
 }
 
 type handler struct {
@@ -122,9 +142,15 @@ func Serve(addr string, reg *monitor.Registry, ctrl Controller, sys *monitor.Sys
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", h.index)
 	mux.HandleFunc("/egress.js", serveEgressJS)
+	mux.HandleFunc("/vpn-finder.js", serveVPNFinderJS)
+	mux.HandleFunc("/lan.js", serveLANJS)
+	mux.HandleFunc("/api/lan", h.setLAN)
 	mux.HandleFunc("/api/state", h.getState)
 	mux.HandleFunc("/api/toggle", h.toggle)
 	mux.HandleFunc("/api/egress", h.setEgressMode)
+	mux.HandleFunc("/api/egress/vpn", h.getVPNInterfaces)
+	mux.HandleFunc("/api/egress/check", h.checkEgress)
+	mux.HandleFunc("/api/egress/vpn/find", h.findVPN)
 	mux.HandleFunc("/api/kill", h.kill)
 	mux.HandleFunc("/api/keys/add", h.addKey)
 	mux.HandleFunc("/api/keys/remove", h.removeKey)
@@ -216,29 +242,37 @@ func (h *handler) getState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := state{
-		EgressMode:      info.EgressMode,
-		EgressSupported: info.EgressSupported,
-		LastEgress:      info.LastEgress,
-		Name:            info.Name,
-		Relay:           info.Relay,
-		Connected:       info.Connected,
-		Enabled:         info.Enabled,
-		Uptime:          int64(time.Since(info.Since).Seconds()),
-		MaxSessions:     info.MaxSessions,
-		Keys:            keys,
-		Autostart:       h.ctrl.Autostart(),
-		CanAutostart:    info.CanAutostart,
-		Version:         info.Version,
-		Sessions:        snap.Sessions,
-		InRate:          snap.InRate,
-		OutRate:         snap.OutRate,
-		TotalIn:         snap.TotalIn,
-		TotalOut:        snap.TotalOut,
-		History:         snap.History,
-		CPUProc:         sys.CPUProc,
-		RSSMB:           sys.RSSMB,
-		CPUSys:          sys.CPUSys,
-		MemSys:          sys.MemSys,
+		LANOnly:               info.LANOnly,
+		LANAddr:               info.LANAddr,
+		LANSubnet:             info.LANSubnet,
+		EgressMode:            info.EgressMode,
+		EgressSupported:       info.EgressSupported,
+		EgressDirectSupported: info.EgressDirectSupported,
+		VPNConfigurable:       info.VPNConfigurable,
+		VPNInterface:          info.VPNInterface,
+		VPNDNS:                info.VPNDNS,
+		LastEgress:            info.LastEgress,
+		EgressCheckHosts:      info.EgressCheckHosts,
+		Name:                  info.Name,
+		Relay:                 info.Relay,
+		Connected:             info.Connected,
+		Enabled:               info.Enabled,
+		Uptime:                int64(time.Since(info.Since).Seconds()),
+		MaxSessions:           info.MaxSessions,
+		Keys:                  keys,
+		Autostart:             h.ctrl.Autostart(),
+		CanAutostart:          info.CanAutostart,
+		Version:               info.Version,
+		Sessions:              snap.Sessions,
+		InRate:                snap.InRate,
+		OutRate:               snap.OutRate,
+		TotalIn:               snap.TotalIn,
+		TotalOut:              snap.TotalOut,
+		History:               snap.History,
+		CPUProc:               sys.CPUProc,
+		RSSMB:                 sys.RSSMB,
+		CPUSys:                sys.CPUSys,
+		MemSys:                sys.MemSys,
 	}
 	if resp.Sessions == nil {
 		resp.Sessions = []monitor.SessionSnapshot{}
@@ -363,6 +397,7 @@ func (h *handler) revealKey(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "value": value})
 }
 
+// GPT: LAN invitations use the bound local address and never carry a VPS address.
 func (h *handler) keyInvite(w http.ResponseWriter, r *http.Request) {
 	if !checkPost(w, r) {
 		return
@@ -374,8 +409,16 @@ func (h *handler) keyInvite(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	server := h.ctrl.Info().PublicSocks
-	if server == "" {
+	info := h.ctrl.Info()
+	inv := protocol.Invitation{Version: 1, Server: info.PublicSocks, Name: "invite"}
+	if info.LANOnly {
+		if info.LANAddr == "" {
+			http.Error(w, "lan_address_required", http.StatusBadRequest)
+			return
+		}
+		inv = protocol.Invitation{Version: protocol.LANInvitationVersion, Address: info.LANAddr,
+			Subnet: info.LANSubnet, KeyID: body.ID, Name: "invite"}
+	} else if inv.Server == "" {
 		http.Error(w, "не задан адрес для приглашений (-public-socks)", http.StatusBadRequest)
 		return
 	}
@@ -384,24 +427,24 @@ func (h *handler) keyInvite(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	name := "invite"
+	inv.Key = value
 	for _, k := range h.ctrl.Keys() {
 		if k.ID == body.ID {
-			name = k.Label
+			inv.Name = k.Label
 			break
 		}
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"version": 1,
-		"server":  server,
-		"key":     value,
-		"name":    name,
-	})
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(inv)
 }
 
 func (h *handler) agentInvite(w http.ResponseWriter, r *http.Request) {
 	if !checkPost(w, r) {
+		return
+	}
+	if h.ctrl.Info().LANOnly {
+		http.Error(w, "lan_no_relay", http.StatusBadRequest)
 		return
 	}
 	relay, token, publicSocks := h.ctrl.AgentInvite()
