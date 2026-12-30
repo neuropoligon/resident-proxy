@@ -61,25 +61,32 @@ func (a *Agent) SetLAN(value string) error {
 	return nil
 }
 
+// #GPT: Stop sharing and cancel streams when closing the current listener.
 func (a *Agent) closeLAN() {
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
 	if a.lan != nil {
 		_ = a.lan.listener.Close()
 		a.lan = nil
+		a.setEnabledLocked(false)
 	}
 }
 
-// GPT: Refuse clients outside the bound subnet before admitting them to the common stream handler.
+// #GPT: Release controls on failure without disabling a replacement LAN listener.
 func (a *Agent) acceptLAN(lan *lanListener) {
 	for {
 		conn, err := lan.listener.AcceptTCP()
 		if err != nil {
 			a.stateMu.Lock()
-			if a.lan == lan {
+			active := a.lan == lan
+			if active {
 				a.lan = nil
+				a.setEnabledLocked(false)
 			}
 			a.stateMu.Unlock()
+			if active && a.log != nil {
+				a.log.Printf("LAN listener stopped: %v", err)
+			}
 			_ = lan.listener.Close()
 			return
 		}

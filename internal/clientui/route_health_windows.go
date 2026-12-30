@@ -23,8 +23,18 @@ func windowsDNSMatches(parent context.Context, domain string) bool {
 	return err == nil && len(ips) == 1 && ips[0].IP.Equal(net.ParseIP(windowsroute.Loopback))
 }
 
-// GPT: Confirm the system resolver and obtain an HTTPS response through the loopback bridge.
+// #GPT: Match the agent's daily and monthly limits. Zero means unlimited.
+func quotaExhausted(p *invitePolicyView) bool {
+	return p != nil && ((p.DayBytes > 0 && p.DayUsed >= p.DayBytes) ||
+		(p.MonthBytes > 0 && p.MonthUsed >= p.MonthBytes))
+}
+
+// #GPT: Avoid reporting an exhausted route as ready on startup or a manual check.
 func (r *windowsRoute) probe(parent context.Context, run *windowsRouteRun) {
+	if quotaExhausted(r.status().Policy) {
+		r.setResult("blocked", "failed")
+		return
+	}
 	if len(run.programs) != 0 {
 		r.probeManaged(parent, run.domain, run.password)
 		return
@@ -135,6 +145,7 @@ func (r *windowsRoute) watch(run *windowsRouteRun) {
 	}
 }
 
+// #GPT: Publish exhausted quotas with a blocked status and recheck when allowance returns.
 func (r *windowsRoute) checkOwner(run *windowsRouteRun, lost, guarded bool, policy *invitePolicyView, code string) bool {
 	if r.run != run || run.ctx.Err() != nil {
 		return lost
@@ -148,10 +159,17 @@ func (r *windowsRoute) checkOwner(run *windowsRouteRun, lost, guarded bool, poli
 		r.setResult("blocked", "failed")
 		return true
 	}
+	exhausted := quotaExhausted(policy)
 	r.mu.Lock()
 	r.view.Policy = policy
+	if exhausted {
+		r.view.State, r.view.Probe, r.view.CheckedAt = "blocked", "failed", time.Now().Format(time.RFC3339)
+	}
 	r.mu.Unlock()
-	if lost {
+	if exhausted {
+		return true
+	}
+	if lost || quotaExhausted(view.Policy) {
 		r.probe(run.ctx, run)
 		return r.status().State != "ready"
 	}

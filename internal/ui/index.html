@@ -923,8 +923,11 @@ $("autostart").addEventListener("change", async () => {
 });
 
 $("trayNote").textContent = T.trayNote;
-poll();
-setInterval(poll, 1000);
+//#GPT: Wait for lan.js before the first state response can trigger renderLAN.
+document.addEventListener("DOMContentLoaded", () => {
+  poll();
+  setInterval(poll, 1000);
+}, { once: true });
 </script>
 <script src="/egress.js"></script>
 <script src="/vpn-finder.js"></script>

@@ -91,6 +91,7 @@ let routeBusy = false;
 
 let shownPolicy = "";
 
+//#GPT: A key without domain restrictions arrives with a null list.
 function renderRoutePolicy(s) {
   $("routeInvite").textContent = routeText.invite;
   $("routeInvite").disabled = routeBusy || (Boolean(s.app_proxy) && s.enabled);
@@ -100,8 +101,9 @@ function renderRoutePolicy(s) {
   const picker = $("routeDomainPicker");
   const list = $("routeDomain");
   const policy = s.policy;
+  const domains = policy?.domains ?? [];
   terms.hidden = !policy;
-  picker.hidden = !policy?.domains?.length;
+  picker.hidden = !domains.length;
   const egressNote = $("routeEgress");
   egressNote.hidden = !policy?.egress_mode;
   if (policy?.egress_mode) {
@@ -123,17 +125,17 @@ function renderRoutePolicy(s) {
     routeText.day + " " + left(policy.day_bytes, policy.day_used),
     routeText.month + " " + left(policy.month_bytes, policy.month_used),
     routeText.speed + " " + speed, s.lan_address ? routeText.lan + " " + s.lan_address : ""].filter(Boolean).join(" · ");
-  if (!policy.domains?.length) terms.textContent += " " + routeText.no_domains;
+  if (!domains.length) terms.textContent += " " + routeText.no_domains;
 
   if (shownPolicy !== policy.checked_at) {
     const prev = list.value;
-    list.replaceChildren(...policy.domains.map((domain) => {
+    list.replaceChildren(...domains.map((domain) => {
       const option = document.createElement("option");
       option.value = option.textContent = domain;
       return option;
     }));
-    if (policy.domains.includes(prev)) list.value = prev;
-    else if (policy.domains.includes(s.domain)) list.value = s.domain;
+    if (domains.includes(prev)) list.value = prev;
+    else if (domains.includes(s.domain)) list.value = s.domain;
     shownPolicy = policy.checked_at;
   }
   list.disabled = routeBusy || s.state !== "off";
@@ -219,15 +221,20 @@ async function pollRoute() {
   renderRoute();
 }
 
+//#GPT: Always release the controls after an action, even if polling fails.
 async function runRoute(action, fields = {}) {
   if (routeBusy) return;
   routeBusy = true;
-  $("routeError").hidden = true;
-  renderRoute();
-  const res = await post(routeEndpoint, { action, ...fields }, routeHeaders);
-  await pollRoute();
-  routeBusy = false;
-  renderRoute();
+  let res;
+  try {
+    $("routeError").hidden = true;
+    renderRoute();
+    res = await post(routeEndpoint, { action, ...fields }, routeHeaders);
+    await pollRoute();
+  } finally {
+    routeBusy = false;
+    renderRoute();
+  }
   if (res.error) {
     const code = routeState?.preview && res.error === "invite_mismatch"
       ? "preview_invite_mismatch" : res.error;

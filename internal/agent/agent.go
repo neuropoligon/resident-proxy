@@ -93,6 +93,7 @@ type Agent struct {
 	ticks int
 }
 
+// #GPT: Finish legacy state migration before starting the agent.
 func New(cfg Config, logger *log.Logger) (*Agent, error) {
 	guard, err := NewGuard(cfg.AllowPorts)
 	if err != nil {
@@ -130,41 +131,8 @@ func New(cfg Config, logger *log.Logger) (*Agent, error) {
 	}
 	a.egressMode, a.egressVPN = settings.Mode, settings.VPN
 
-	migrated := false
-	if a.limPath != "" {
-		st, err := limits.Load(a.limPath)
-		if err != nil && !cfg.LANOnly && a.limPath != legacyStatePath() {
-			if old, oldErr := limits.Load(legacyStatePath()); oldErr == nil {
-				st, err = old, nil
-				migrated = true
-			}
-		}
-		if err == nil {
-			a.keys = st.Keys
-			a.defaultLimits = st.Values
-			if migrated {
-				// В старом формате лимиты были общими на узел.
-				// Переносим их на ключи, у которых своих ещё нет.
-				for i := range a.keys {
-					if isZeroValues(a.keys[i].Limits) {
-						a.keys[i].Limits = st.Values
-					}
-				}
-			}
-		} else {
-			a.log.Printf("состояние не загружено: %v", err)
-		}
-	}
-
-	a.stateMu.Lock()
-	for i := range a.keys {
-		a.rollKeyLocked(&a.keys[i])
-	}
-	a.stateMu.Unlock()
-
-	if migrated {
-		a.flushLimits()
-		_ = os.Remove(legacyStatePath())
+	if err := a.loadLimits(legacyStatePath()); err != nil {
+		return nil, fmt.Errorf("load agent state: %w", err)
 	}
 
 	a.log.Printf("ключей: %d", len(a.keys))
@@ -558,8 +526,13 @@ func (a *Agent) Info() ui.Info {
 // #GPT: выключение отменяет все потоки, включая те, которые ещё открываются.
 func (a *Agent) SetEnabled(v bool) {
 	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	a.setEnabledLocked(v)
+}
+
+// #GPT: Reuse the same shutdown path when the active LAN listener fails under stateMu.
+func (a *Agent) setEnabledLocked(v bool) {
 	if v && a.cfg.LANOnly && a.lan == nil {
-		a.stateMu.Unlock()
 		return
 	}
 	a.enabled.Store(v)
@@ -568,7 +541,6 @@ func (a *Agent) SetEnabled(v bool) {
 			flow.stopLocked()
 		}
 	}
-	a.stateMu.Unlock()
 }
 
 func (a *Agent) KillAll() { a.reg.KillAll() }
@@ -943,6 +915,7 @@ func legacyStatePath() string {
 	return filepath.Join(filepath.Dir(exe), "agent-state.json")
 }
 
+// #GPT: Index whole Cyrillic letters and cover the full uint64 range.
 func humanBytes(n uint64) string {
 	const unit = 1024
 	if n < unit {
@@ -953,5 +926,5 @@ func humanBytes(n uint64) string {
 		div *= unit
 		exp++
 	}
-	return fmt.Sprintf("%.1f %cБ", float64(n)/float64(div), "КМГТП"[exp])
+	return fmt.Sprintf("%.1f %cБ", float64(n)/float64(div), []rune("КМГТПЭ")[exp])
 }
